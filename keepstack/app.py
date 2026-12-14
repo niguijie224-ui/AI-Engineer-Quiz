@@ -9,6 +9,8 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+import csv
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
@@ -179,15 +181,90 @@ def list_assets(
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
     collection_id: Optional[int] = None,
-    status: str = "active",
     sort: str = "newest",
     mode: str = "keyword",
-    limit: int = Query(60, le=200),
-    offset: int = 0,
+    include_tag: Optional[list[str]] = Query(None),
+    exclude_tag: Optional[list[str]] = Query(None),
+    limit: int = Query(60, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     user: dict = Depends(require_user),
 ):
     return search.search(q=q, media_type=media_type, tag=tag, collection_id=collection_id,
-                         status=status, sort=sort, mode=mode, limit=limit, offset=offset)
+                         sort=sort, mode=mode, limit=limit, offset=offset,
+                         include_tag=include_tag, exclude_tag=exclude_tag)
+
+
+def _csv_safe(value) -> str:
+    text = "" if value is None else str(value)
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace() or char == "\ufeff" or unicodedata.category(char) in {"Cc", "Cf"}:
+            index += 1
+            continue
+        break
+    if index < len(text) and text[index] in "=+-@":
+        return "'" + text
+    return text
+
+
+@app.get("/api/assets/export")
+def export_assets(
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    collection_id: Optional[int] = None,
+    sort: str = "newest",
+    mode: str = "keyword",
+    include_tag: Optional[list[str]] = Query(None),
+    exclude_tag: Optional[list[str]] = Query(None),
+    user: dict = Depends(require_user),
+):
+    result = search.search(
+        q=q, media_type=media_type, tag=tag, collection_id=collection_id,
+        sort=sort, mode=mode, limit=2_147_483_647, offset=0,
+        include_tag=include_tag, exclude_tag=exclude_tag,
+    )
+    items = result["items"]
+    rows_by_id = {}
+    tags_by_id = {}
+    if items:
+        ids = [item["id"] for item in items]
+        placeholders = ",".join("?" for _ in ids)
+        conn = get_conn()
+        rows = conn.execute(
+            f"SELECT id, uuid, title, description, filename, media_type, created_at "
+            f"FROM assets WHERE id IN ({placeholders})", ids,
+        ).fetchall()
+        rows_by_id = {row["id"]: row for row in rows}
+        tag_rows = conn.execute(
+            f"SELECT at.asset_id, t.name FROM asset_tags at "
+            f"JOIN tags t ON t.id = at.tag_id WHERE at.asset_id IN ({placeholders}) "
+            "ORDER BY at.asset_id, t.name", ids,
+        ).fetchall()
+        for row in tag_rows:
+            tags_by_id.setdefault(row["asset_id"], []).append(row["name"])
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["uuid", "title", "description", "filename", "media_type", "tags", "created_at"])
+    for item in items:
+        row = rows_by_id[item["id"]]
+        writer.writerow([
+            _csv_safe(row["uuid"]),
+            _csv_safe(row["title"]),
+            _csv_safe(row["description"]),
+            _csv_safe(row["filename"]),
+            _csv_safe(row["media_type"]),
+            _csv_safe(", ".join(tags_by_id.get(item["id"], []))),
+            _csv_safe(row["created_at"]),
+        ])
+    content = "\ufeff" + output.getvalue()
+    return Response(
+        content=content,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="assets-export.csv"'},
+    )
 
 
 def _get_asset_or_404(uuid: str) -> dict:

@@ -7,9 +7,12 @@ import io
 import json
 import os
 import tempfile
+import uuid
+import csv
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 os.environ["KEEPSTACK_DATA_DIR"] = tempfile.mkdtemp(prefix="keepstack-test-")
 os.environ["KEEPSTACK_AI_ENABLED"] = "false"
@@ -20,6 +23,7 @@ from keepstack import ai, ingest, ocr, search, standards, storage, thumbnails, v
 from keepstack.auth import (hash_password, make_token, role_at_least,  # noqa: E402
                          verify_password, verify_token)
 from keepstack.db import get_conn, init_db  # noqa: E402
+from keepstack.app import app  # noqa: E402
 
 
 def _img_bytes(color=(90, 130, 240), size=(400, 300)):
@@ -60,6 +64,53 @@ def _split_img_bytes():
             img.putpixel((x, y), (220, 30, 30) if x < 50 else (30, 180, 80))
     img.save(buf, format="JPEG")
     return buf.getvalue()
+
+
+def _asset_with_tags(title, tags):
+    seed = sum(ord(char) for char in title) + get_conn().execute(
+        "SELECT COALESCE(MAX(id), 0) FROM assets"
+    ).fetchone()[0] * 17
+    color = ((seed * 3) % 240 + 1, (seed * 5) % 240 + 1, (seed * 7) % 240 + 1)
+    asset = ingest.ingest_stream(io.BytesIO(_img_bytes(color=color)), f"{title.lower().replace(' ', '_')}.jpg",
+                                 title=title)
+    conn = get_conn()
+    for name in tags:
+        conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
+        tag_id = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
+        conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?, ?)",
+                     (asset["id"], tag_id))
+    conn.commit()
+    return asset
+
+
+def _filter_fixture():
+    conn = get_conn()
+    suffix = conn.execute("SELECT COALESCE(MAX(id), 0) FROM assets").fetchone()[0]
+    red = f"query-red-{suffix}"
+    blue = f"query-blue-{suffix}"
+    green = f"query-green-{suffix}"
+    first = _asset_with_tags("Filter Alpha", [red, blue])
+    second = _asset_with_tags("Filter Beta", [red, green])
+    third = _asset_with_tags("Filter Gamma", [blue, green])
+    collection_id = conn.execute(
+        "INSERT INTO collections (uuid, name, kind, created_at) VALUES (?, ?, 'folder', ?)",
+        (str(uuid.uuid4()), "Filter Collection", "2026-01-01T00:00:00Z"),
+    ).lastrowid
+    conn.executemany(
+        "INSERT INTO collection_assets (collection_id, asset_id) VALUES (?, ?)",
+        [(collection_id, first["id"]), (collection_id, second["id"])],
+    )
+    conn.commit()
+    return first, second, third, collection_id, red, blue, green
+
+
+@pytest.fixture
+def api_client():
+    with TestClient(app) as client:
+        response = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        assert response.status_code == 200
+        client.headers.update({"Authorization": f"Bearer {response.json()['token']}"})
+        yield client
 
 
 def setup_module(_):
@@ -107,6 +158,164 @@ def test_keyword_search_finds_by_title():
     res = search.search(q="harbor")
     assert res["total"] >= 1
     assert any("harbor" in (i["title"] or "").lower() for i in res["items"])
+
+
+def test_tag_and_collection_filters_use_existing_relations():
+    first, second, third, collection_id, red, _, _ = _filter_fixture()
+
+    by_tag = search.search(tag=red)
+    assert {item["id"] for item in by_tag["items"]} == {first["id"], second["id"]}
+
+    by_collection = search.search(collection_id=collection_id)
+    assert {item["id"] for item in by_collection["items"]} == {first["id"], second["id"]}
+
+
+def test_combined_tag_filters_use_and_and_exclusion_semantics():
+    first, second, third, _, red, blue, green = _filter_fixture()
+
+    included = search.search(include_tag=[red, blue])
+    assert [item["id"] for item in included["items"]] == [first["id"]]
+
+    excluded = search.search(include_tag=red, exclude_tag=[green])
+    assert [item["id"] for item in excluded["items"]] == [first["id"]]
+
+    assert search.search(include_tag="missing-tag")["total"] == 0
+    assert search.search(exclude_tag="missing-tag")["total"] == search.search()["total"]
+    assert search.search(include_tag="red", exclude_tag="red")["total"] == 0
+    assert search.search(include_tag=[red, red])["total"] == 2
+    assert {item["id"] for item in search.search(tag=red)["items"]} == {
+        first["id"], second["id"]
+    }
+    assert third["id"] not in {item["id"] for item in included["items"]}
+
+
+def test_search_ignores_non_active_status_argument():
+    asset = _asset_with_tags("Deleted Filter Asset", ["status-check"])
+    conn = get_conn()
+    conn.execute("UPDATE assets SET status = 'deleted' WHERE id = ?", (asset["id"],))
+    conn.commit()
+
+    assert asset["id"] not in {item["id"] for item in search.search(status="deleted")["items"]}
+    assert search.search(status="deleted")["total"] == search.search()["total"]
+
+
+def test_sort_orders_are_stable_with_id_tiebreaker():
+    assets = [_asset_with_tags(f"Stable {letter}", []) for letter in ("A", "B", "C")]
+    conn = get_conn()
+    ids = [asset["id"] for asset in assets]
+    conn.executemany(
+        "UPDATE assets SET title = 'Stable', size = 123, created_at = '2026-01-01T00:00:00Z' WHERE id = ?",
+        [(asset_id,) for asset_id in ids],
+    )
+    for asset_id in ids:
+        ingest.reindex_fts(asset_id)
+    conn.commit()
+
+    assert [item["id"] for item in search.search(q="stable", sort="newest")["items"]] == list(reversed(ids))
+    assert [item["id"] for item in search.search(q="stable", sort="oldest")["items"]] == ids
+    assert [item["id"] for item in search.search(q="stable", sort="name")["items"]] == ids
+    assert [item["id"] for item in search.search(q="stable", sort="largest")["items"]] == list(reversed(ids))
+
+
+def test_keyword_search_honors_requested_sort():
+    first = _asset_with_tags("Alpha ranked result", [])
+    second = _asset_with_tags("Zulu ranked result", [])
+
+    result = search.search(q="ranked", sort="name")
+    matching = [item["id"] for item in result["items"] if item["id"] in {first["id"], second["id"]}]
+    assert matching == [first["id"], second["id"]]
+
+
+def test_total_matches_filtered_pages_without_duplicates():
+    first, second, _, _, red, _, _ = _filter_fixture()
+    result = search.search(include_tag=[red], limit=1, offset=0)
+    next_page = search.search(include_tag=[red], limit=1, offset=1)
+
+    assert result["total"] == 2
+    assert len(result["items"]) == 1
+    assert len(next_page["items"]) == 1
+    assert result["items"][0]["id"] != next_page["items"][0]["id"]
+    assert {result["items"][0]["id"], next_page["items"][0]["id"]} == {first["id"], second["id"]}
+
+
+def test_assets_api_exposes_combined_filters_and_validates_paging(api_client):
+    first, second, third, collection_id, red, blue, green = _filter_fixture()
+    params = [("include_tag", red), ("include_tag", blue), ("exclude_tag", green)]
+    response = api_client.get("/api/assets", params=params)
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [first["id"]]
+    assert third["id"] not in {item["id"] for item in response.json()["items"]}
+
+    legacy = api_client.get("/api/assets", params={"tag": red, "collection_id": collection_id})
+    assert {item["id"] for item in legacy.json()["items"]} == {first["id"], second["id"]}
+    assert api_client.get("/api/assets?status=deleted").json()["total"] == api_client.get("/api/assets").json()["total"]
+    assert api_client.get("/api/assets?limit=0").status_code == 422
+    assert api_client.get("/api/assets?offset=-1").status_code == 422
+
+
+def test_export_route_requires_auth_and_is_before_uuid_route(api_client):
+    from keepstack.app import app as application
+
+    with TestClient(application) as anonymous:
+        response = anonymous.get("/api/assets/export")
+        assert response.status_code == 401
+
+    response = api_client.get("/api/assets/export")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/csv; charset=utf-8"
+    assert response.headers["content-disposition"] == 'attachment; filename="assets-export.csv"'
+
+
+def test_export_has_fixed_header_for_empty_results(api_client):
+    response = api_client.get("/api/assets/export", params={"include_tag": "does-not-exist"})
+    assert response.status_code == 200
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert rows == [["uuid", "title", "description", "filename", "media_type", "tags", "created_at"]]
+
+
+def test_export_contains_all_tags_and_matches_paginated_list(api_client):
+    first, second, _, _, red, blue, _ = _filter_fixture()
+    conn = get_conn()
+    for name in ("zeta", "alpha"):
+        conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
+        tag_id = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
+        conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?, ?)",
+                     (first["id"], tag_id))
+    conn.commit()
+
+    pages = []
+    for offset in (0, 1):
+        page = api_client.get("/api/assets", params={"tag": red, "limit": 1, "offset": offset})
+        pages.extend(item["uuid"] for item in page.json()["items"])
+    response = api_client.get("/api/assets/export", params={"tag": red, "limit": 1, "offset": 1})
+    rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert [row["uuid"] for row in rows] == pages
+    first_row = next(row for row in rows if row["uuid"] == first["uuid"])
+    expected_tags = [row["name"] for row in conn.execute(
+        "SELECT t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+        "WHERE at.asset_id = ? ORDER BY t.name", (first["id"],)
+    )]
+    assert first_row["tags"] == ", ".join(expected_tags)
+    assert set(pages) == {first["uuid"], second["uuid"]}
+
+
+def test_export_escapes_special_characters_and_formula_prefixes(api_client):
+    asset = _asset_with_tags("CSV Special", ["csv-tag"])
+    conn = get_conn()
+    conn.execute(
+        "UPDATE assets SET title = ?, description = ?, filename = ? WHERE id = ?",
+        (" \t=SUM(A1:A2)", "\n+secret,\"value\"", "line\nfile,\".jpg", asset["id"]),
+    )
+    conn.commit()
+
+    response = api_client.get("/api/assets/export", params={"tag": "csv-tag"})
+    rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert rows[0]["title"] == "' \t=SUM(A1:A2)"
+    assert rows[0]["description"] == "'\n+secret,\"value\""
+    assert rows[0]["filename"] == "line\nfile,\".jpg"
+    stored = conn.execute("SELECT title, description, filename FROM assets WHERE id = ?", (asset["id"],)).fetchone()
+    assert stored["title"] == " \t=SUM(A1:A2)"
+    assert stored["description"] == "\n+secret,\"value\""
 
 
 def test_semantic_search_returns_ranked_results():

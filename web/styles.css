@@ -128,6 +128,33 @@ button, input, select { font-family: inherit; font-size: inherit; }
 .chip { background: var(--accent-dim); color: var(--accent); padding: 6px var(--s2); border-radius: 999px; font-size: 13px; cursor: pointer; }
 .chip::after { content: " \00d7"; }
 
+/* ---------- asset filters / pagination ---------- */
+.filter-panel {
+  display: grid; grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto;
+  gap: var(--s2); align-items: end; margin-bottom: var(--s3); padding: var(--s2);
+  background: var(--base-1); border: 1px solid var(--base-3); border-radius: var(--radius);
+}
+.filter-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.filter-field label, .page-size { color: var(--muted); font-size: 13px; }
+.filter-field select {
+  width: 100%; min-height: 86px; background: var(--base-0); border: 1px solid var(--base-3);
+  color: var(--text); border-radius: var(--radius-sm); padding: 4px;
+}
+.filter-field select option:checked { background: var(--accent-dim); color: var(--accent); }
+.exclude-filter select option:checked { background: rgba(199, 53, 83, .12); color: var(--danger); }
+.selected-tags { display: flex; flex-wrap: wrap; gap: 4px; min-height: 26px; padding-top: 4px; }
+.filter-tag {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px 2px 8px;
+  border-radius: 999px; background: var(--accent-dim); color: var(--accent); font-size: 12px;
+}
+.exclude-filter .filter-tag { background: rgba(199, 53, 83, .12); color: var(--danger); }
+.filter-tag button { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; }
+.pagination { display: flex; align-items: center; justify-content: center; gap: var(--s2); margin-top: var(--s4); }
+.pagination button:disabled { cursor: not-allowed; opacity: .45; }
+.page-size { display: flex; align-items: center; gap: var(--s1); margin-left: var(--s2); }
+.page-size select { background: var(--base-1); border: 1px solid var(--base-3); color: var(--text); border-radius: var(--radius-sm); padding: 4px 8px; }
+.empty.error { color: var(--danger); }
+
 /* ---------- grid ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--s3); }
 .card {
@@ -225,4 +252,6 @@ button, input, select { font-family: inherit; font-size: inherit; }
   .topbar { grid-template-columns: 1fr; gap: var(--s2); }
   .layout { grid-template-columns: 1fr; }
   .sidebar { display: none; }
+  .filter-panel { grid-template-columns: 1fr; }
+  .view-head { align-items: flex-start; flex-direction: column; }
 }

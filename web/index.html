@@ -79,10 +79,38 @@
                 <option value="name">Name</option>
                 <option value="largest">Largest</option>
               </select>
+              <button id="btn-export" class="btn btn-primary" type="button">Export CSV</button>
             </div>
           </div>
+          <section class="filter-panel" aria-label="Asset filters">
+            <div class="filter-field">
+              <label for="include-tag-select">Include tags</label>
+              <select id="include-tag-select" multiple size="4" aria-describedby="include-tags-selected"></select>
+              <div id="include-tags-selected" class="selected-tags" aria-live="polite"></div>
+            </div>
+            <div class="filter-field exclude-filter">
+              <label for="exclude-tag-select">Exclude tags</label>
+              <select id="exclude-tag-select" multiple size="4" aria-describedby="exclude-tags-selected"></select>
+              <div id="exclude-tags-selected" class="selected-tags" aria-live="polite"></div>
+            </div>
+            <button id="btn-clear-filters" class="btn btn-ghost" type="button">Clear filters</button>
+          </section>
           <div id="grid" class="grid"></div>
-          <div id="empty" class="empty hidden">No assets yet. Click Upload to get started.</div>
+          <div id="loading" class="empty hidden">Loading assets...</div>
+          <div id="error-state" class="empty error hidden"></div>
+          <div id="empty" class="empty hidden">No matching assets.</div>
+          <div id="pagination" class="pagination hidden">
+            <button id="page-prev" class="btn" type="button">Previous</button>
+            <span id="page-status" class="muted"></span>
+            <button id="page-next" class="btn" type="button">Next</button>
+            <label class="page-size">Per page
+              <select id="page-size">
+                <option value="24">24</option>
+                <option value="48">48</option>
+                <option value="120">120</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <div id="view-collections" class="view hidden">

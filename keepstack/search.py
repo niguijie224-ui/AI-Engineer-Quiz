@@ -17,10 +17,10 @@ from . import ai
 from .db import get_conn
 
 SORTS = {
-    "newest": "a.created_at DESC",
-    "oldest": "a.created_at ASC",
-    "name": "a.title ASC",
-    "largest": "a.size DESC",
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "name": "a.title ASC, a.id ASC",
+    "largest": "a.size DESC, a.id DESC",
 }
 
 
@@ -41,41 +41,58 @@ def search(
     mode: str = "keyword",
     limit: int = 60,
     offset: int = 0,
+    include_tag: Optional[list[str] | str] = None,
+    exclude_tag: Optional[list[str] | str] = None,
 ) -> dict:
     conn = get_conn()
+    status = "active"
 
     # Semantic mode ranks the candidate pool by embedding similarity.
     if mode == "semantic" and q.strip():
-        return _semantic_search(q, media_type, status, limit, offset)
+        return _semantic_search(q, media_type, limit, offset)
 
     where = ["a.status = ?"]
     params: list = [status]
-    join = ""
+    joins: list[str] = []
 
     if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
+        joins.append("JOIN asset_fts f ON f.rowid = a.id")
         where.append("asset_fts MATCH ?")
         params.append(_fts_query(q))
     if media_type:
         where.append("a.media_type = ?")
         params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
+    include_tags = _normalise_tags([tag] if tag else [], include_tag)
+    exclude_tags = _normalise_tags([], exclude_tag)
+    for tag_name in include_tags:
+        where.append(
+            "EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+            "WHERE at.asset_id = a.id AND t.name = ?)"
+        )
+        params.append(tag_name)
+    for tag_name in exclude_tags:
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+            "WHERE at.asset_id = a.id AND t.name = ?)"
+        )
+        params.append(tag_name)
     if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
+        where.append(
+            "EXISTS (SELECT 1 FROM collection_assets ca "
+            "WHERE ca.asset_id = a.id AND ca.collection_id = ?)"
+        )
         params.append(collection_id)
 
     where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
+    order = SORTS.get(sort, SORTS["newest"])
+    from_sql = "assets a " + " ".join(joins)
 
     total = conn.execute(
-        f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
+        f"SELECT COUNT(*) AS c FROM {from_sql} WHERE {where_sql}", params
     ).fetchone()["c"]
 
     rows = conn.execute(
-        f"""SELECT a.* FROM assets a{join} WHERE {where_sql}
+        f"""SELECT a.* FROM {from_sql} WHERE {where_sql}
             ORDER BY {order} LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     ).fetchall()
@@ -88,11 +105,24 @@ def search(
     }
 
 
-def _semantic_search(q, media_type, status, limit, offset) -> dict:
+def _normalise_tags(*groups: Optional[list[str] | str]) -> list[str]:
+    values: list[str] = []
+    for group in groups:
+        if not group:
+            continue
+        candidates = [group] if isinstance(group, str) else group
+        for value in candidates:
+            name = value.strip().lower()
+            if name and name not in values:
+                values.append(name)
+    return values
+
+
+def _semantic_search(q, media_type, limit, offset) -> dict:
     conn = get_conn()
     qvec = ai.embed(q)
     where = ["status = ?", "embedding IS NOT NULL"]
-    params: list = [status]
+    params: list = ["active"]
     if media_type:
         where.append("media_type = ?")
         params.append(media_type)
@@ -110,7 +140,7 @@ def _semantic_search(q, media_type, status, limit, offset) -> dict:
         card = _card(dict(r))
         card["score"] = round(score, 4)
         items.append(card)
-    return {"total": len(scored), "items": items, "facets": _facets(status), "mode": "semantic"}
+    return {"total": len(scored), "items": items, "facets": _facets("active"), "mode": "semantic"}
 
 
 def more_like(asset_id: int, limit: int = 12) -> list[dict]:
